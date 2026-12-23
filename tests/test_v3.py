@@ -187,6 +187,22 @@ class PanelTests(unittest.TestCase):
         self.assertIn("🟢 Vigia", main.fmt_status(mock.Mock(throttled=0), st))
 
 
+class AvisosTest(unittest.TestCase):
+    def test_delivers_once_escapes_and_reports_error_after(self):
+        st, tg = {}, mock.Mock()
+        items = [{"id": 7, "titulo": "Ana <b>", "texto": "a & b"}]
+        with mock.patch.object(painel, "avisos", return_value=(items, None)) as q:
+            main.job_avisos(tg, st)
+            main.job_avisos(tg, st)
+            self.assertEqual(q.call_args[0][0], [7])  # confirma o que já entregou
+        self.assertEqual(tg.send.call_count, 1)
+        self.assertIn("Ana &lt;b&gt;", tg.send.call_args[0][0])
+        with mock.patch.object(painel, "avisos", return_value=([dict(items[0], id=8)], "Error")):
+            main.job_avisos(tg, st)
+        self.assertEqual(tg.send.call_count, 2)
+        self.assertEqual(st["avisos_ok"], [7, 8])
+        self.assertEqual(st["saude"]["jobs"]["avisos"]["falhas"], 1)
+
 class MesesTest(unittest.TestCase):
     def test_monthly_matches_foco_box(self):
         ov = {"monthMetrics": {"month": "2027-01"}, "monthly": [{"month": "2026-11", "commission": 100.5}],

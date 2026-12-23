@@ -7,6 +7,7 @@ import requests
 from . import events as ev_mod, sales as sales_mod
 
 URL = "https://goaspekto.com.br/focoradical/ingest.php"
+AVISOS_URL = "https://goaspekto.com.br/sistema/avisos.php"
 EVENT_FIELDS = ("id", "title", "sport", "city", "uf", "date", "status", "deadline", "vagas", "partnership", "link", "panel",
                 "site", "commission", "photographers", "waitlist", "price_premium", "price_high", "price_medium", "price_low",
                 "price_video", "organizer", "launch", "km", "min", "line_km", "score", "reasons", "relevant", "level_ok")
@@ -26,6 +27,15 @@ def push(body):
     if not out.get("ok"):
         raise RuntimeError(f"painel recusou: {str(out.get('error'))[:120]}")
     return out
+
+
+def avisos(received):
+    """Fila do Aspekto OS (aprovações e resumo do dia) -> (avisos, erro do resumo). `received`: ids já entregues."""
+    r = requests.post(os.environ.get("AVISOS_URL") or AVISOS_URL, json={"recebidos": received}, timeout=40,
+                      headers={"Authorization": f"Bearer {os.environ['PAINEL_KEY'].strip()}", "User-Agent": "foco-bot"})
+    r.raise_for_status()
+    out = r.json()
+    return out.get("avisos") or [], out.get("erro")
 
 
 def slim(ev, research=None):

@@ -663,7 +663,7 @@ def job_events_now(client, tg, state):
 
 
 JOB_LABEL = {"vigia": "Vigia de eventos novos", "eventos": "Varredura completa", "vendas": "Vendas", "relatorio": "Relatório diário",
-             "semana": "Resumo semanal", "painel-eventos": "Envio de eventos ao painel", "painel-contas": "Envio de vendas ao painel"}
+             "semana": "Resumo semanal", "painel-eventos": "Envio de eventos ao painel", "painel-contas": "Envio de vendas ao painel", "avisos": "Avisos do Aspekto OS"}
 
 
 def fmt_status(client, state):
@@ -761,6 +761,24 @@ def job_panel(client, state, extras):
         print("painel: saúde", type(ex).__name__)
 
 
+def job_avisos(tg, state):
+    """Avisos do Aspekto OS no Telegram, só para o chat principal. A confirmação vai na busca seguinte;
+    os ids ficam na memória para não repetir se ela se perder. O conteúdo nunca vai para o log (é público)."""
+    got = state.setdefault("avisos_ok", [])
+    try:
+        with saude.timed(state, "avisos"):
+            items, err = painel.avisos(got[-200:])
+            for a in items:
+                if a["id"] not in got:
+                    tg.send(f"📋 <b>{e(a['titulo'])}</b>\n\n{e(a['texto'].strip())}", silent=quiet())
+                    got.append(a["id"])
+            if err:  # só depois de entregar o resto
+                raise RuntimeError(f"resumo do dia: {str(err)[:120]}")
+    except Exception as ex:
+        print("avisos:", type(ex).__name__)
+    del got[:-200]
+
+
 def job_extra(acc, client, tg, sub, state):
     """Conta extra: avisos de venda e mudanças na agenda, com o nome da conta na frente."""
     tg.flush()
@@ -796,6 +814,8 @@ def job_listen(client, tg, state, minutes=50, sales_every=None):
             sold = job_auto(client, tg, state, commands=False)
             for x in extras:
                 job_extra(*x, state)
+            if painel.enabled():
+                job_avisos(tg, state)
             if painel.enabled() and (sold or time.time() - last_panel >= PANEL_EVERY):
                 last_panel = time.time()
                 job_panel(client, state, extras)
