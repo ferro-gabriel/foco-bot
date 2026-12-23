@@ -146,6 +146,7 @@ class PanelTests(unittest.TestCase):
             "photographer-events/detail": {"photographersCount": 5, "ranking": {"rank": 2, "total": 5}, "place": "Itajaí", "stateAbbreviation": "SC"},
             "painel-financeiro/saldo": {"availableAmount": 10, "bankAccount": {"holder": "FULANO", "account": "123-4"}, "upcoming": []},
             "photographer-dashboard/overview": {"level": {"currentLevel": "Avançado"}, "wallet": {"points": 1}},
+            "photographer-events/performance": {"byResolution": [{"key": "alta", "total": 3}, {"key": "ultra", "total": 0}]},
             "report/transfer-history": {"items": [{"dateCreated": 1, "amount": 5, "statusLabel": "Transferido", "account": "123-4"}]},
         }
         real = fake.get_json
@@ -202,6 +203,28 @@ class AvisosTest(unittest.TestCase):
         self.assertEqual(tg.send.call_count, 2)
         self.assertEqual(st["avisos_ok"], [7, 8])
         self.assertEqual(st["saude"]["jobs"]["avisos"]["falhas"], 1)
+
+class DetalhesTest(unittest.TestCase):
+    def test_organizer_and_briefing_reach_the_panel(self):
+        c, cache = tb.FakeClient(), {}
+        ev = next(x for x in events.fetch_all(c, cache=cache) if x["id"] == "300001")
+        self.assertEqual((ev["organizer"], ev["org_phone"], ev["group"]), ("Fulana OP", "47900000000", "https://chat.whatsapp.com/ABC123"))
+        self.assertIn("Largada 7h", ev["briefing"])
+        self.assertNotIn("<", ev["briefing"])
+        self.assertNotIn("briefing", cache["300001"]["d"])  # texto longo não fica na memória do bot
+        self.assertEqual(painel.slim(ev)["org_phone"], "47900000000")
+
+    def test_watch_fills_old_details_without_alerting(self):
+        st = base_state()
+        st["ev_details"] = {x["id"]: {"t": 9e12, "d": {}} for x in events_list()}  # memória da versão anterior
+        c, tg = tb.FakeClient(), Recorder(st)
+        with mock.patch.dict(os.environ, {"PAINEL_KEY": "x"}), mock.patch.object(painel, "push") as push:
+            main.job_watch(c, tg, st)
+            n = c.detail_calls
+            main.job_watch(c, tg, st)
+        self.assertEqual((n, c.detail_calls, push.call_count, tg.sent), (3, 3, 1, []))
+        self.assertFalse(push.call_args[0][0]["completo"])
+        self.assertNotIn("painel_versao", st)
 
 class MesesTest(unittest.TestCase):
     def test_monthly_matches_foco_box(self):

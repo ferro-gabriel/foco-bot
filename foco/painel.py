@@ -10,8 +10,12 @@ URL = "https://goaspekto.com.br/focoradical/ingest.php"
 AVISOS_URL = "https://goaspekto.com.br/sistema/avisos.php"
 EVENT_FIELDS = ("id", "title", "sport", "city", "uf", "date", "status", "deadline", "vagas", "partnership", "link", "panel",
                 "site", "commission", "photographers", "waitlist", "price_premium", "price_high", "price_medium", "price_low",
-                "price_video", "organizer", "launch", "km", "min", "line_km", "score", "reasons", "relevant", "level_ok")
-ANALYSES_PER_RUN = 4  # cada análise são 4 consultas: aos poucos, para não apertar o site
+                "price_video", "organizer", "launch", "km", "min", "line_km", "score", "reasons", "relevant", "level_ok",
+                "org_phone", "points", "credits", "identification", "partnership_label", "exclusivity", "slot_limit", "min_level",
+                "min_resolution", "upload_limit", "address", "briefing", "group", "conflicts")
+VERSION = 2           # mudou o que o painel mostra: a lista completa é enviada na hora, sem esperar a varredura
+ANALYSIS_VERSION = "v2"
+ANALYSES_PER_RUN = 5  # cada análise são 5 consultas: aos poucos, para não apertar o site
 
 
 def enabled():
@@ -70,6 +74,8 @@ def analyse(client, cid):
     perf = client.get_json("/next-api/accounting/event-performance-by-competition", {"competition_id": cid})
     live = client.get_json("/next-api/photographer-dashboard/live", {"competitionId": cid})
     det = client.get_json("/next-api/photographer-events/detail", {"id": cid})
+    res = client.get_json("/next-api/photographer-events/performance", {"id": cid})
+    op = det.get("organizerContact") or {}
     b = next((x for x in perf.get("breakdowns") or [] if x.get("role") == "photographer"), {})
     conv, hist = a.get("conversion") or {}, a.get("histogram") or {}
     return {
@@ -84,6 +90,14 @@ def analyse(client, cid):
         "comissao_pct": (det.get("commissions") or {}).get("officialRate"),
         "cidade": det.get("place"), "uf": det.get("stateAbbreviation"),
         "proprio": bool(det.get("isAllSpot")),
+        "op": op.get("name"), "op_fone": "".join(c for c in str(op.get("phoneDisplay") or "") if c.isdigit()) or None,
+        "parceria": (det.get("partnershipBadge") or {}).get("label"), "exclusividade": (det.get("partnershipBadge") or {}).get("exclusivityLabel"),
+        "pontos": det.get("points"), "site": ev_mod._site(det.get("externalLink")),
+        "resolucoes": {r.get("key"): r.get("total") for r in res.get("byResolution") or [] if r.get("total")},
+        "primeira_foto": hist.get("firstShot"), "ultima_foto": hist.get("lastShot"),
+        "por_foto": b.get("avgPerPhoto"), "por_video": b.get("avgPerVideo"), "media_fotos": b.get("eventAveragePhotoCount"),
+        "loja_pct": b.get("storeSharePercent"), "melhor_dia_pct": (b.get("bestDay") or {}).get("percentOfTotal"),
+        "ultima_venda": (live.get("sales") or {}).get("lastSale"),
         "pedidos_brutos": {str(o["id"]): o.get("gross") for o in live.get("recentOrders") or []},
     }
 
@@ -114,7 +128,7 @@ def collect(client, acc, sub):
     sales = sales_mod.fetch_sales(client)
     items = sales_mod.fetch_confirmed(client, older_than=mem.get("ate") or "2000", max_pages=40)
     orders = group_orders(items, sales)
-    sig = {cid: f"{s['orders']}|{s['photos']}|{s['videos']}|{s['revenue']}" for cid, s in sales.items()}
+    sig = {cid: f"{ANALYSIS_VERSION}|{s['orders']}|{s['photos']}|{s['videos']}|{s['revenue']}" for cid, s in sales.items()}
     known = mem.get("analises") or {}
     todo = sorted((c for c in sales if known.get(c) != sig[c]),
                   key=lambda c: "".join(reversed(sales[c]["date"].split("/"))), reverse=True)[:ANALYSES_PER_RUN]

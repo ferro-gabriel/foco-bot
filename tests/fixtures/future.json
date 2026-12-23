@@ -27,8 +27,8 @@
              "photographersCount": 12, "photographersCountIsWaitingApproval": false,
              "priceProfile": {"isVideo": true, "videoPrice": 22.9, "imageTypes": [
                {"name": "Premium 4500 Pixels", "price": 19.9}, {"name": "Alta 3450 Pixels", "price": 16.9}]},
-             "identificationType": "Somente por Detecção Facial", "organizerContact": null,
-             "formatedLaunchDate": "17/10/2030 12:00", "registrationTerms": {"briefing": "<p>longo</p>"}},
+             "identificationType": "Somente por Detecção Facial", "organizerContact": {"name": "Fulana OP", "phoneDisplay": "(47) 90000-0000", "whatsappUrl": "https://wa.me/5547900000000"},
+             "formatedLaunchDate": "17/10/2030 12:00", "registrationTerms": {"briefing": "<p>Grupo: https://chat.whatsapp.com/ABC123</p><script>x</script><ul><li>Largada 7h</li></ul>"}},
   "275615": {"photographersCount": 18, "photographersCountIsWaitingApproval": true},
   "300003": {"photographersCount": 25, "photographersCountIsWaitingApproval": true}
  }

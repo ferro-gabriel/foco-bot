@@ -27,7 +27,8 @@ DETAIL_TTL_H = 6        # detalhes (fotógrafos, preços) valem por algumas hora
 DETAILS_PER_SCAN = 70   # detalhes pedidos por varredura (~1 s cada); o resto usa o que está guardado
 DETAIL_KEYS = ("commissions", "points", "credits", "photographersCount", "photographersCountIsWaitingApproval",
                "waitingListTotalPending", "priceProfile", "identificationType", "organizerContact", "formatedLaunchDate",
-               "minUploadResolution", "uploadLimit")
+               "minUploadResolution", "uploadLimit", "exactLocation")
+DETAIL_VERSION = 2      # mudou o que é guardado de cada evento: relê aos poucos, sem esperar as 6 h
 SCHEDULE_DAYS = 60      # a "Minha Agenda" só aceita ~2 meses por consulta
 
 
@@ -94,6 +95,18 @@ def _site(url):
     return url if re.match(r"^https?://[^\s\"<>]+$", url) else None
 
 
+def plain(html, limit=3000):
+    """Instruções do evento em texto simples (o painel nunca recebe HTML da Foco)."""
+    soup = BeautifulSoup(html or "", "html.parser")
+    for tag in soup.find_all(["br", "p", "li", "div", "h1", "h2", "h3", "h4", "tr"]):
+        tag.append("\n")
+    lines = [re.sub(r"\s+", " ", x).strip() for x in soup.get_text().split("\n")]
+    return "\n".join(x for x in lines if x)[:limit] or None
+
+
+GROUP_RX = re.compile(r"https://chat\.whatsapp\.com/[A-Za-z0-9]+")
+
+
 def parse_item(it, detail=None):
     """Um evento da API (lista + detalhe opcional) no formato que o resto do bot usa."""
     d = detail or {}
@@ -103,9 +116,12 @@ def parse_item(it, detail=None):
     deadline = it.get("waitingListDeadline") if wl_open else it.get("registerDate")
     count = d.get("photographersCount")
     waiting = bool(d.get("photographersCountIsWaitingApproval"))
-    org = d.get("organizerContact")
-    if isinstance(org, dict):
-        org = org.get("name") or org.get("company") or None
+    op = d.get("organizerContact")
+    op = op if isinstance(op, dict) else {"name": op}
+    org = (op.get("name") or op.get("company") or "").strip() or None
+    phone = re.sub(r"\D", "", str(op.get("phoneDisplay") or "")) or None
+    place = d.get("exactLocation") if isinstance(d.get("exactLocation"), dict) else {}
+    pb = it.get("partnershipBadge") or {}
     profile = d.get("priceProfile") or {}
     return {
         "id": str(it["id"]),
@@ -136,7 +152,17 @@ def parse_item(it, detail=None):
         "credits": _float(d.get("credits")),
         "identification": d.get("identificationType"),
         "organizer": org,
+        "org_phone": phone,
         "launch": d.get("formatedLaunchDate"),
+        "partnership_label": pb.get("label"),
+        "exclusivity": pb.get("exclusivityLabel"),
+        "slot_limit": slots.get("limit"),
+        "min_level": slots.get("minimumLevelName"),
+        "min_resolution": d.get("minUploadResolution"),
+        "upload_limit": _float(d.get("uploadLimit")),
+        "address": place.get("address"),
+        "briefing": d.get("briefing"),
+        "group": d.get("group"),
     }
 
 
@@ -152,6 +178,10 @@ def _pages(client, path, params=None, max_pages=40):
     return out
 
 
+def outdated(cache, i):
+    return (cache.get(i) or {}).get("v") != DETAIL_VERSION
+
+
 def fetch_details(client, ids, cache=None, prune=True):
     """Detalhe de cada evento, guardado em `cache` (memória do bot) por DETAIL_TTL_H horas.
     `prune` esquece quem não está em `ids` (use False quando `ids` é só uma parte da lista)."""
@@ -159,8 +189,8 @@ def fetch_details(client, ids, cache=None, prune=True):
     now = datetime.now().timestamp()
     out = {}
     # os que nunca foram lidos primeiro, depois os mais antigos; sem estourar o limite do site
-    stale = sorted((i for i in ids if now - (cache.get(i) or {}).get("t", 0) >= DETAIL_TTL_H * 3600),
-                   key=lambda i: (cache.get(i) or {}).get("t", 0))[:DETAILS_PER_SCAN]
+    stale = sorted((i for i in ids if now - (cache.get(i) or {}).get("t", 0) >= DETAIL_TTL_H * 3600 or outdated(cache, i)),
+                   key=lambda i: (i in cache, not outdated(cache, i), (cache.get(i) or {}).get("t", 0)))[:DETAILS_PER_SCAN]
     for i in [i for i in ids if i not in stale]:
         out[i] = (cache.get(i) or {}).get("d")
     for i in stale:
@@ -168,8 +198,11 @@ def fetch_details(client, ids, cache=None, prune=True):
         try:
             full = client.get_json("/next-api/competition/future-detail", {"id": i})
             d = {k: full.get(k) for k in DETAIL_KEYS}  # só o que o bot usa (a memória fica pequena)
-            cache[i] = {"t": now, "d": d}
-            out[i] = d
+            brief = plain((full.get("registrationTerms") or {}).get("briefing"))
+            group = GROUP_RX.search((full.get("registrationTerms") or {}).get("briefing") or "")
+            d["group"] = group.group(0) if group else None
+            cache[i] = {"t": now, "d": d, "v": DETAIL_VERSION}
+            out[i] = dict(d, briefing=brief)  # o texto vai só para o painel, que guarda: a memória do bot fica pequena
         except Exception as ex:  # um detalhe faltando não derruba a lista
             print("detalhe do evento indisponível:", i, ex)
             out[i] = (c or {}).get("d")

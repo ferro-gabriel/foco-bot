@@ -67,7 +67,7 @@ def fmt_event(ev):
     if ev.get("points"):
         info.append(f"🏅 {int(ev['points'])} pontos")
     if ev.get("organizer"):
-        info.append(f"🏢 {e(ev['organizer'])}")
+        info.append(f"🏢 OP {e(ev['organizer'])}" + (f" {e(ev['org_phone'])}" if ev.get("org_phone") else ""))
     if ev.get("launch"):
         info.append(f"🚀 lançamento {e(ev['launch'])}")
     deadline = ""
@@ -295,11 +295,14 @@ def send_events_to_panel(events, state, full):
     try:
         with saude.timed(state, "painel-eventos"):
             painel.push_events(events, state.get("pesquisa"), full)
+        if full:
+            state["painel_versao"] = painel.VERSION
     except Exception as ex:  # painel fora do ar não pode parar o bot
         print("painel indisponível:", type(ex).__name__)
 
 
 MAX_WATCH_DETAILS = 25
+FILL_PER_PASS = 12  # detalhes que faltam no painel, completados aos poucos a cada passada do vigia
 
 
 def job_watch(client, tg, state):
@@ -311,11 +314,18 @@ def job_watch(client, tg, state):
     raw = ev_mod.fetch_near(client)
     ids = [i for i, it in raw.items() if i not in seen or ev_mod.status_of(it) != seen[i]["status"]]
     ids = sorted(ids, key=int, reverse=True)[:MAX_WATCH_DETAILS]  # número maior = cadastrado há menos tempo
+    agenda = {k: dict(v, id=k) for k, v in (state.get("agenda") or {}).items()}
+    cache = state.setdefault("ev_details", {})
+    if painel.enabled():
+        fill = sorted((i for i in raw if i not in ids and ev_mod.outdated(cache, i)), key=lambda i: raw[i].get("date") or "9999")[:FILL_PER_PASS]
+        if fill:  # só completa o painel: não gera aviso
+            details = ev_mod.fetch_details(client, fill, cache, prune=False)
+            send_events_to_panel(mark_agenda(enrich([ev_mod.parse_item(raw[i], details.get(i)) for i in fill], state), agenda), state, full=False)
     if not ids:
         return 0
-    details = ev_mod.fetch_details(client, ids, state.setdefault("ev_details", {}), prune=False)
+    details = ev_mod.fetch_details(client, ids, cache, prune=False)
     events = enrich([ev_mod.parse_item(raw[i], details.get(i)) for i in ids], state)
-    mark_agenda(events, {k: dict(v, id=k) for k, v in (state.get("agenda") or {}).items()})
+    mark_agenda(events, agenda)
     new, changed, deadlines = triage(events, state)
     announce(tg, new, changed, deadlines)
     send_events_to_panel(events, state, full=False)
@@ -856,6 +866,9 @@ def job_auto(client, tg, state, commands=True):
         run("eventos", full_key, job_events, client, tg, state, morning=morning)
         if morning and done.get(full_key):
             done[f"morning-{today}"] = True
+    elif painel.enabled() and state.get("painel_versao") != painel.VERSION and not done.get(f"painel-{today}-{t.hour}"):
+        done[f"painel-{today}-{t.hour}"] = True  # no máximo uma tentativa por hora
+        attempt("eventos", "eventos", job_events, client, tg, state)
     else:
         attempt("vigia", "vigia", job_watch, client, tg, state)
     if t.hour >= config.REPORT_HOUR:
