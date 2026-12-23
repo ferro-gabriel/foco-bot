@@ -5,7 +5,7 @@ Os relatórios antigos que ainda existem (média, tipo de imagem, detalhe do ped
 """
 import re
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from bs4 import BeautifulSoup
@@ -163,12 +163,12 @@ def payment_name(s):
 
 
 def to_local(stamp):
-    """Datas da API de pedidos vêm em UTC."""
+    """Datas da API de pedidos: horário de Brasília. (Até o painel antigo vinham em UTC; conferido em
+    22/12/2026 com o "última venda há 47 min" do site e com a planilha de notas.)"""
     try:
-        dt = datetime.strptime(stamp[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        return datetime.strptime(stamp[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ)
     except (TypeError, ValueError):
         return None
-    return dt.astimezone(TZ)
 
 
 def parse_confirmed(j):
@@ -192,8 +192,13 @@ def fetch_confirmed(client, older_than=None, max_pages=10):
     Lê páginas até chegar em vendas pagas antes de `older_than` (ISO, horário de Brasília);
     sem `older_than`, lê só a 1ª página."""
     out = []
+    params = {"per-page": 50}
+    if older_than:  # sem período a Foco devolve só o mês atual e a venda da virada do mês some
+        first = older_than[:10] if len(older_than) >= 10 else "2000-01-01"
+        params.update({"UserConfirmedProductSearch[date_from]": first,
+                       "UserConfirmedProductSearch[date_to]": (datetime.now(TZ) + timedelta(days=1)).strftime("%Y-%m-%d")})
     for page in range(1, max_pages + 1):
-        j = client.get_json("/next-api/accounting/confirmed-orders", {"page": page, "per-page": 50})
+        j = client.get_json("/next-api/accounting/confirmed-orders", dict(params, page=page))
         items = parse_confirmed(j)
         out += items
         if not items or page >= _pages(j) or not older_than:

@@ -21,9 +21,13 @@ STATUS_LABEL = {
 OPEN_STATUSES = {"aberto", "espera"}
 PENDING_ORGANIZER = 11  # status do evento: aguardando aprovação do organizador
 PUBLIC_PAGE = "https://www.focoradical.com.br/evento/"
+# Foco 3.0: cada evento tem endereço próprio, com o botão "Confirmar inscrição" no topo.
+PANEL_EVENT = "https://www.focomarket.com.br/painel/eventos/"
 DETAIL_TTL_H = 6        # detalhes (fotógrafos, preços) valem por algumas horas: não pede tudo toda hora
+DETAILS_PER_SCAN = 70   # detalhes pedidos por varredura (~1 s cada); o resto usa o que está guardado
 DETAIL_KEYS = ("commissions", "points", "credits", "photographersCount", "photographersCountIsWaitingApproval",
-               "waitingListTotalPending", "priceProfile", "identificationType", "organizerContact", "formatedLaunchDate")
+               "waitingListTotalPending", "priceProfile", "identificationType", "organizerContact", "formatedLaunchDate",
+               "minUploadResolution", "uploadLimit")
 SCHEDULE_DAYS = 60      # a "Minha Agenda" só aceita ~2 meses por consulta
 
 
@@ -77,6 +81,19 @@ def _float(v):
         return None
 
 
+def panel_link(event_id):
+    """Página do evento na Foco 3.0, onde a inscrição é confirmada."""
+    return f"{PANEL_EVENT}{event_id}"
+
+
+def _site(url):
+    """Site oficial informado no evento (só http/https; às vezes vem sem o https://)."""
+    url = (url or "").strip()
+    if url and "://" not in url and re.match(r"^[\w-]+(\.[\w-]+)+(/|$)", url):
+        url = "https://" + url
+    return url if re.match(r"^https?://[^\s\"<>]+$", url) else None
+
+
 def parse_item(it, detail=None):
     """Um evento da API (lista + detalhe opcional) no formato que o resto do bot usa."""
     d = detail or {}
@@ -103,6 +120,10 @@ def parse_item(it, detail=None):
         "vagas": slots.get("availableSlots"),
         "partnership": {"official": "oficial", "no_partnership": "sem", "photographer": "fotografo"}.get(badge),
         "link": PUBLIC_PAGE + it["path"] if it.get("path") else None,
+        "panel": panel_link(it["id"]),
+        "site": _site(it.get("externalLink")),
+        "line_km": it.get("distanceKm"),  # linha reta, calculada pela Foco a partir da sua cidade
+        "level_ok": slots.get("isEligible"),
         "commission": _float((d.get("commissions") or {}).get("officialRate")),
         "points": _float(d.get("points")),
         "photographers": None if waiting else _float(count),
@@ -131,16 +152,19 @@ def _pages(client, path, params=None, max_pages=40):
     return out
 
 
-def fetch_details(client, ids, cache=None):
-    """Detalhe de cada evento, guardado em `cache` (memória do bot) por DETAIL_TTL_H horas."""
+def fetch_details(client, ids, cache=None, prune=True):
+    """Detalhe de cada evento, guardado em `cache` (memória do bot) por DETAIL_TTL_H horas.
+    `prune` esquece quem não está em `ids` (use False quando `ids` é só uma parte da lista)."""
     cache = cache if cache is not None else {}
     now = datetime.now().timestamp()
     out = {}
-    for i in ids:
+    # os que nunca foram lidos primeiro, depois os mais antigos; sem estourar o limite do site
+    stale = sorted((i for i in ids if now - (cache.get(i) or {}).get("t", 0) >= DETAIL_TTL_H * 3600),
+                   key=lambda i: (cache.get(i) or {}).get("t", 0))[:DETAILS_PER_SCAN]
+    for i in [i for i in ids if i not in stale]:
+        out[i] = (cache.get(i) or {}).get("d")
+    for i in stale:
         c = cache.get(i)
-        if c and now - c.get("t", 0) < DETAIL_TTL_H * 3600:
-            out[i] = c["d"]
-            continue
         try:
             full = client.get_json("/next-api/competition/future-detail", {"id": i})
             d = {k: full.get(k) for k in DETAIL_KEYS}  # só o que o bot usa (a memória fica pequena)
@@ -149,9 +173,22 @@ def fetch_details(client, ids, cache=None):
         except Exception as ex:  # um detalhe faltando não derruba a lista
             print("detalhe do evento indisponível:", i, ex)
             out[i] = (c or {}).get("d")
-    for k in [k for k in cache if k not in ids]:  # esquece eventos que saíram da lista
+    for k in [k for k in cache if k not in ids] if prune else []:  # esquece eventos que saíram da lista
         del cache[k]
     return out
+
+
+def fetch_near(client, radius_km=None, days_ahead=None):
+    """Lista leve (sem detalhes) de tudo num raio da sua cidade: 2 ou 3 consultas em vez da varredura completa.
+    É o que permite vigiar eventos novos a cada poucos minutos. {id: item cru da API}"""
+    today = date.today()
+    items = _pages(client, "/next-api/competition/future-list", {
+        "CompetitionSearch[future_list_date_from]": today.strftime("%d/%m/%Y"),
+        "CompetitionSearch[future_list_date_to]": (today + timedelta(days=days_ahead or config.DAYS_AHEAD)).strftime("%d/%m/%Y"),
+        "CompetitionSearch[radius_km]": radius_km or config.WATCH_RADIUS_KM,
+        "per-page": 100,
+    })
+    return {str(it["id"]): it for it in items}
 
 
 def fetch_all(client, days_ahead=None, cache=None):

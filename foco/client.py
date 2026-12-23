@@ -10,6 +10,10 @@ EXPIRED_MSG = "A sessão da Foco venceu: renove o FOCO_COOKIE"
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"
 
 
+MIN_GAP = 1.1      # segundos entre pedidos: medido em 22/12/2026, ~40 pedidos em 30 s já dão erro 429
+MAX_WAIT = 60      # espera máxima quando ela manda esperar
+
+
 class LoginError(RuntimeError):
     pass
 
@@ -27,14 +31,37 @@ class FocoClient:
     """O login do site exige captcha, então o bot usa a sessão aberta por você no navegador
     (secret FOCO_COOKIE) e nunca envia usuário e senha."""
 
-    def __init__(self, cookie=None):
+    def __init__(self, cookie=None, env="FOCO_COOKIE"):
+        self.env = env
+        self.throttled = 0  # quantas vezes o site pediu para ir mais devagar (vai para /status)
+        self._last = 0.0
         self.s = requests.Session()
         self.s.headers["User-Agent"] = UA
         # presos ao domínio da Foco: não vão junto em requisições para outros endereços
-        for name, value in parse_cookie_header(cookie or os.environ.get("FOCO_COOKIE", "")).items():
+        for name, value in parse_cookie_header(cookie or os.environ.get(env, "")).items():
             self.s.cookies.set(name, value, domain=DOMAIN, path="/")
         self.logged = False
         self.expired = False  # sessão recusada: não insiste até o cookie ser renovado
+
+    def _fetch(self, url, **kw):
+        """GET com intervalo mínimo entre pedidos e respeito ao 429 (Retry-After)."""
+        for attempt in range(3):
+            gap = MIN_GAP - (time.monotonic() - self._last)
+            if gap > 0:
+                time.sleep(gap)
+            r = self.s.get(url, **kw)
+            self._last = time.monotonic()
+            if r.status_code != 429:
+                return r
+            self.throttled += 1
+            if attempt == 2:
+                break
+            try:
+                wait = float(r.headers.get("Retry-After") or 0)
+            except ValueError:
+                wait = 0
+            time.sleep(min(MAX_WAIT, max(wait, 8 * (attempt + 1))))
+        return r
 
     def login(self):
         """Confere se a sessão ainda vale. Falha de rede sobe como RequestException, não como sessão vencida."""
@@ -42,8 +69,8 @@ class FocoClient:
             raise LoginError(EXPIRED_MSG)
         if not self.s.cookies:
             self.expired = True
-            raise LoginError("FOCO_COOKIE não configurado")
-        r = self.s.get(BASE + "/competition/future", timeout=30)
+            raise LoginError(f"{self.env} não configurado")
+        r = self._fetch(BASE + "/competition/future", timeout=30)
         if "/site/login" in r.url or "/code-access" in r.url:
             self.expired = True
             raise LoginError(EXPIRED_MSG)
@@ -55,7 +82,7 @@ class FocoClient:
             self.login()
         for attempt in range(retries + 1):
             try:
-                r = self.s.get(BASE + path, params=params, timeout=40)
+                r = self._fetch(BASE + path, params=params, timeout=40)
                 if "/site/login" in r.url:  # sessão caiu
                     self.logged = False
                     self.login()
@@ -75,7 +102,7 @@ class FocoClient:
         relogged = False
         for attempt in range(retries + 1):
             try:
-                r = self.s.get(BASE + path, params=params, timeout=40, headers={"Accept": "application/json"})
+                r = self._fetch(BASE + path, params=params, timeout=40, headers={"Accept": "application/json"})
                 if (r.status_code in (401, 403, 404) or "/site/login" in r.url) and not relogged:
                     relogged = True
                     self.logged = False

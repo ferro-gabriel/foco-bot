@@ -95,7 +95,7 @@ class ParseTests(unittest.TestCase):
 
     def test_confirmed(self):
         items = sales.parse_confirmed({"items": [confirmed(None, 1, "RRLL1", "2026-10-16 14:41:08")]})
-        self.assertEqual(items[0]["paid_at"][:16], "2026-10-16T11:41")  # UTC → Brasília
+        self.assertEqual(items[0]["paid_at"][:16], "2026-10-16T14:41")  # já vem no horário de Brasília
         self.assertEqual(items[0]["payment"], "Pix")
 
     def test_status_rules(self):
@@ -237,7 +237,7 @@ class FlowTests(unittest.TestCase):
                          "curitiba/pr": {"km": 220, "min": 170}}}
         tg = Telegram(state)
         sent = []
-        tg.send = lambda t: sent.append(t)
+        tg.send = lambda t, buttons=None, silent=False: sent.append(t)
         tg.photos = lambda urls, cap=None: sent.append(("fotos", len(urls), cap))
         tg.album = lambda items, cap=None: sent.append(
             ("album", ["sem marca" if i.get("data") else "miniatura" for i in items], cap))
@@ -251,20 +251,21 @@ class FlowTests(unittest.TestCase):
             n = len(sent)
             main.job_events(c, tg, state)
             joined = "\n".join(x for x in sent[n:] if isinstance(x, str))
-            self.assertIn("evento(s) novo(s)", joined)
+            self.assertIn("Evento novo", joined)
+            self.assertIn("focomarket.com.br/painel/eventos/300001", joined)  # link direto da Foco 3.0
             self.assertIn("abriu lista de espera", joined)
 
         main.job_sales(c, tg, state)                            # base
         self.assertIn("Monitor de vendas ligado", sent[-1])
         c.sales = sales_json(1520.0, 207)
         from datetime import datetime, timedelta
-        t1 = datetime.utcnow() + timedelta(minutes=1)
+        t1 = datetime.now(main.TZ).replace(tzinfo=None) + timedelta(minutes=1)
         t2 = t1 + timedelta(minutes=2)
         f = lambda dt: dt.strftime("%Y-%m-%d %H:%M:%S")
         c.confirmed = [confirmed(None, 11055904, "RRLL2699443", f(t2)),
                        confirmed(None, 11055461, "RRLL2699441", f(t1)),
                        confirmed(None, 11055461, "RRLL2699442", f(t1), "Alta 3450 Pixels", 5.0)] + c.confirmed
-        local = (t1 - timedelta(hours=3)).strftime("%H:%M")
+        local = t1.strftime("%H:%M")
         n = len(sent)
         main.job_sales(c, tg, state)
         albums = [x for x in sent[n:] if x[0] == "album"]
@@ -326,10 +327,10 @@ class FlowTests(unittest.TestCase):
         from foco.telegram import Telegram
         state, sent = {}, []
         tg = Telegram(state)
-        tg.send = lambda t: sent.append(t)
+        tg.send = lambda t, buttons=None, silent=False: sent.append(t)
         tg.album = lambda items, cap=None: sent.append(("album", cap))
         c = FakeClient()
-        base = datetime.utcnow() - timedelta(hours=1)
+        base = datetime.now(main.TZ).replace(tzinfo=None) - timedelta(hours=1)
         stamp = lambda dt: dt.strftime("%Y-%m-%d %H:%M:%S")
         # 300 fotos antigas (6 páginas), a mais nova há 1h
         c.confirmed = [confirmed(None, 11000000 - k, f"RRLL269944{k:05d}", stamp(base - timedelta(minutes=10 * k)))
@@ -340,12 +341,12 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(main.job_sales(c, tg, state), 0)
         self.assertEqual(len(sent), 1)
         # entra 1 venda nova: 1 aviso
-        c.confirmed.insert(0, confirmed(None, 11999999, "RRLL2699443", stamp(datetime.utcnow())))
+        c.confirmed.insert(0, confirmed(None, 11999999, "RRLL2699443", stamp(datetime.now(main.TZ).replace(tzinfo=None))))
         self.assertEqual(main.job_sales(c, tg, state), 1)
         self.assertEqual(len(sent), 2)
         self.assertIn("Pedido 11999999", sent[-1][1])
         # muitas de uma vez: um resumo só
-        c.confirmed[:0] = [confirmed(None, 12000000 + k, f"RRLL269944X{k}", stamp(datetime.utcnow())) for k in range(20)]
+        c.confirmed[:0] = [confirmed(None, 12000000 + k, f"RRLL269944X{k}", stamp(datetime.now(main.TZ).replace(tzinfo=None))) for k in range(20)]
         main.job_sales(c, tg, state)
         self.assertEqual(len(sent), 3)
         self.assertIn("20 pedidos novos", sent[-1])
@@ -355,7 +356,7 @@ class FlowTests(unittest.TestCase):
         from foco.telegram import Telegram
         state, sent = {"seen_sales": ["1|x"]}, []
         tg = Telegram(state)
-        tg.send = lambda t: sent.append(t)
+        tg.send = lambda t, buttons=None, silent=False: sent.append(t)
         tg.album = lambda items, cap=None: sent.append(cap)
         c = FakeClient()
         c.confirmed = [confirmed(None, 5, "RRLL2699445", "2026-01-01 10:00:00")]

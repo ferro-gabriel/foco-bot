@@ -1,7 +1,7 @@
 """Bot da Foco Radical do Gabriel.
 
 Uso:
-  python main.py listen     # o que o GitHub roda: responde comandos na hora e checa vendas a cada 3 min
+  python main.py listen     # o que o GitHub roda: responde comandos na hora; vendas e eventos novos a cada 3 min
   python main.py auto       # uma rodada só: comandos pendentes, vendas e tarefas do horário
   python main.py events     # checa eventos disponíveis agora
   python main.py sales      # checa vendas novas agora
@@ -13,10 +13,9 @@ import html
 import sys
 from collections import Counter
 from datetime import date, datetime, timedelta
-from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from foco import config, events as ev_mod, geo, sales as sales_mod, state as st
+from foco import config, events as ev_mod, geo, painel, pesquisa, sales as sales_mod, saude, state as st
 from foco.client import FocoClient
 from foco.telegram import Telegram
 
@@ -80,7 +79,11 @@ def fmt_event(ev):
                 deadline = f" · ⏰ fecha em {int(hrs)}h"
         except ValueError:
             pass
-    panel = "https://www.focomarket.com.br/competition/future?CompetitionSearch%5Bname%5D=" + quote(ev["title"][:40])
+    links = [f'<a href="{ev_mod.panel_link(ev["id"])}">abrir na Foco</a>']
+    if ev.get("site"):
+        links.append(f'<a href="{e(ev["site"])}">site oficial</a>')
+    if ev.get("link"):
+        links.append(f'<a href="{e(ev["link"])}">página pública</a>')
     lines = [
         f"<b>{e(ev['title'])}</b>",
         f"📍 {e(ev['city'])}/{e(ev['uf'])}{dist} · 📅 {WEEKDAYS[d.weekday()] + ' ' + d.strftime('%d/%m') if d else '?'}",
@@ -88,7 +91,7 @@ def fmt_event(ev):
         f"⭐ <b>{ev['score']}</b>/10 · {ev_mod.STATUS_LABEL.get(ev['status'], ev['status'])}{deadline}",
         *(["💲 " + " · ".join(prices)] if prices else []),
         *([" · ".join(info)] if info else []),
-        f"<a href=\"{panel}\">Abrir no painel</a>" + (f" · <a href=\"{e(ev['link'])}\">página do evento</a>" if ev.get("link") else ""),
+        " · ".join(links),
     ]
     if ev.get("mine") == "inscrito":
         lines.insert(1, "✅ <b>Você já está inscrito</b>")
@@ -97,6 +100,19 @@ def fmt_event(ev):
     if ev.get("conflicts"):
         lines.insert(1, "⚠️ Nesse dia você já tem: " + "; ".join(e(c) for c in ev["conflicts"]))
     return "\n".join(lines)
+
+
+def event_buttons(ev):
+    """Botões do aviso: o primeiro cai direto na página do evento, onde fica "Confirmar inscrição"."""
+    label = {"aberto": "Abrir e me inscrever", "espera": "Abrir e entrar na lista de espera"}.get(ev["status"], "Abrir na Foco")
+    if ev.get("mine"):
+        label = "Abrir na Foco"
+    return [(label, ev_mod.panel_link(ev["id"])), ("Site oficial", ev.get("site"))]
+
+
+def quiet():
+    start, end = config.QUIET_HOURS
+    return now().hour >= start or now().hour < end
 
 
 def mark_agenda(events, agenda):
@@ -199,7 +215,7 @@ def push_sistema(events):
         return
     pick = sorted([x for x in events if x.get("relevant") or x.get("mine")], key=lambda x: (-x["score"], x.get("date") or ""))[:60]
     def item(ev):
-        panel = "https://www.focomarket.com.br/competition/future?CompetitionSearch%5Bname%5D=" + quote(ev["title"][:40])
+        panel = ev_mod.panel_link(ev["id"])
         sit = {"inscrito": "Inscrito", "espera": "Lista de espera"}.get(ev.get("mine") or "", ev_mod.STATUS_LABEL.get(ev["status"], ev["status"]))
         reasons = ev.get("reasons") or []
         return {"nome": ev["title"], "data": (ev.get("date") or "")[:10] or None, "cidade": f"{ev.get('city', '')}/{ev.get('uf', '')}".strip("/"),
@@ -214,50 +230,116 @@ def push_sistema(events):
         print("sistema indisponível:", ex)
 
 
+def triage(events, state, first_run=False):
+    """Compara com o que o bot já viu e decide o que vira aviso. Atualiza a memória ANTES de enviar,
+    e o envio tem fila própria: assim um aviso não se perde nem se repete."""
+    seen = state.setdefault("events", {})
+    new, changed, deadlines = [], [], []
+    stamp = now().isoformat(timespec="seconds")
+    for ev in events:
+        old = seen.get(ev["id"])
+        want = ev["relevant"] and not ev["mine"]
+        told = True if old and "told" not in old else bool(old and old["told"])  # memória antiga: já avisado
+        alerts = dict((old or {}).get("alerts") or {})
+        entry = {"title": ev["title"], "date": ev["date"], "status": ev["status"], "score": ev["score"],
+                 "deadline_alerted": (old or {}).get("deadline_alerted"), "told": told or bool(want or ev["mine"])}
+        if want and not first_run:
+            if not told:  # evento novo, ou que só agora ficou grande o bastante para interessar
+                new.append(ev)
+                alerts[ev["status"]] = stamp
+            elif old and ev["status"] != old["status"] and ev["status"] in ev_mod.OPEN_STATUSES:
+                last = alerts.get(ev["status"])  # vaga que abre e fecha várias vezes: no máximo 1 aviso por dia
+                if not last or (now() - datetime.fromisoformat(last)).total_seconds() > 86400:
+                    changed.append((ev, old["status"]))
+                    alerts[ev["status"]] = stamp
+            if (ev["score"] >= config.GOOD_SCORE or ev["watch"]) and ev["status"] in ev_mod.OPEN_STATUSES and ev.get("deadline"):
+                try:
+                    dl = datetime.strptime(ev["deadline"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ)
+                    hrs = (dl - now()).total_seconds() / 3600
+                except ValueError:
+                    hrs = None
+                if hrs is not None and 0 < hrs < config.DEADLINE_ALERT_HOURS and entry["deadline_alerted"] != ev["deadline"]:
+                    entry["deadline_alerted"] = ev["deadline"]
+                    if ev not in new:  # o aviso de evento novo já mostra o prazo
+                        deadlines.append(ev)
+        if alerts:
+            entry["alerts"] = alerts
+        seen[ev["id"]] = entry
+    return new, changed, deadlines
+
+
+def by_score(xs):
+    return sorted(xs, key=lambda x: (-x["score"], x.get("date") or ""))
+
+
+def announce(tg, new, changed, deadlines):
+    silent = quiet()
+    for ev in deadlines:
+        tg.send("⏰ <b>Cadastro fechando!</b>\n\n" + fmt_event(ev), event_buttons(ev), silent)
+    if len(new) > 6:  # muitos de uma vez: um resumo, não uma enxurrada
+        top = by_score([x for x in new if x["status"] in ev_mod.OPEN_STATUSES])[:10]
+        tg.send(f"🆕 <b>{len(new)} eventos novos</b>. "
+                "Os melhores com cadastro ou lista de espera aberta:\n\n" + "\n\n".join(fmt_event(x) for x in top), silent=silent)
+    else:
+        for ev in by_score(new):  # um aviso por evento, cada um com o próprio botão
+            tg.send("🆕 <b>Evento novo</b>\n\n" + fmt_event(ev), event_buttons(ev), silent)
+    for ev, old_status in changed:
+        what = "abriu vaga" if ev["status"] == "aberto" else "abriu lista de espera"
+        tg.send(f"🔔 <b>Mudou: {what}</b> (antes: {ev_mod.STATUS_LABEL.get(old_status, old_status)})\n\n" + fmt_event(ev),
+                event_buttons(ev), silent)
+
+
+def send_events_to_panel(events, state, full):
+    if not painel.enabled():
+        return
+    try:
+        with saude.timed(state, "painel-eventos"):
+            painel.push_events(events, state.get("pesquisa"), full)
+    except Exception as ex:  # painel fora do ar não pode parar o bot
+        print("painel indisponível:", type(ex).__name__)
+
+
+MAX_WATCH_DETAILS = 25
+
+
+def job_watch(client, tg, state):
+    """Vigia rápido (a cada ~3 min, dia e noite): lista leve do raio de casa. Só pede detalhes do que é
+    novo ou mudou de situação. Retorna quantos eventos avisou."""
+    seen = state.get("events")
+    if not seen:
+        return 0  # a primeira varredura completa monta a base
+    raw = ev_mod.fetch_near(client)
+    ids = [i for i, it in raw.items() if i not in seen or ev_mod.status_of(it) != seen[i]["status"]]
+    ids = sorted(ids, key=int, reverse=True)[:MAX_WATCH_DETAILS]  # número maior = cadastrado há menos tempo
+    if not ids:
+        return 0
+    details = ev_mod.fetch_details(client, ids, state.setdefault("ev_details", {}), prune=False)
+    events = enrich([ev_mod.parse_item(raw[i], details.get(i)) for i in ids], state)
+    mark_agenda(events, {k: dict(v, id=k) for k, v in (state.get("agenda") or {}).items()})
+    new, changed, deadlines = triage(events, state)
+    announce(tg, new, changed, deadlines)
+    send_events_to_panel(events, state, full=False)
+    return len(new) + len(changed) + len(deadlines)
+
+
 def job_events(client, tg, state, morning=False):
+    """Varredura completa de SC, PR e RS, de hora em hora: tamanho, preços, agenda e o que fica fora do raio."""
     events = enrich(ev_mod.fetch_all(client, cache=state.setdefault("ev_details", {})), state)
     try:
         agenda = get_agenda(client, state)
         check_agenda_changes(agenda, tg, state)
     except Exception as ex:
-        print("agenda indisponível:", ex)
-        agenda = {}
+        print("agenda indisponível:", type(ex).__name__)
+        agenda = {k: dict(v, id=k) for k, v in (state.get("agenda") or {}).items()}
     mark_agenda(events, agenda)
     push_sistema(events)
-    seen = state.setdefault("events", {})
-    first_run = not seen
-    relevant = [x for x in events if x["relevant"] and not x["mine"]]
-
-    new, changed, deadlines = [], [], []
-    for ev in relevant:
-        old = seen.get(ev["id"])
-        if old is None:
-            if not first_run:
-                new.append(ev)
-        else:
-            if ev["status"] != old["status"] and ev["status"] in ev_mod.OPEN_STATUSES:
-                changed.append((ev, old["status"]))
-        if (ev["score"] >= config.GOOD_SCORE or ev["watch"]) and ev["status"] in ev_mod.OPEN_STATUSES and ev.get("deadline"):
-            try:
-                dl = datetime.strptime(ev["deadline"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ)
-                hrs = (dl - now()).total_seconds() / 3600
-            except ValueError:
-                hrs = None
-            if hrs is not None and 0 < hrs < config.DEADLINE_ALERT_HOURS and (old or {}).get("deadline_alerted") != ev["deadline"]:
-                deadlines.append(ev)
-
-    for ev in events:
-        prev = seen.get(ev["id"], {})
-        seen[ev["id"]] = {
-            "status": ev["status"], "score": ev["score"], "title": ev["title"], "date": ev["date"],
-            "deadline_alerted": ev["deadline"] if ev in deadlines else prev.get("deadline_alerted"),
-        }
-    # limpa eventos que já passaram
-    cutoff = (date.today() - timedelta(days=3)).isoformat()
+    first_run = not state.get("events")
+    new, changed, deadlines = triage(events, state, first_run)
+    seen = state["events"]
+    cutoff = (date.today() - timedelta(days=3)).isoformat()  # limpa eventos que já passaram
     for k in [k for k, v in seen.items() if (v.get("date") or "9999") < cutoff]:
         del seen[k]
-
-    by_score = lambda xs: sorted(xs, key=lambda x: (-x["score"], x.get("date") or ""))
+    relevant = [x for x in events if x["relevant"] and not x["mine"]]
 
     if first_run:
         top = by_score([x for x in relevant if x["status"] in ev_mod.OPEN_STATUSES])[:10]
@@ -265,24 +347,15 @@ def job_events(client, tg, state, morning=False):
                f"{len(relevant)} passam nos seus filtros.\n\n<b>Melhores com cadastro aberto agora:</b>"]
         msg += [fmt_event(x) for x in top] or ["Nenhum aberto no momento."]
         tg.send("\n\n".join(msg))
-        return
-
-    for ev in deadlines:
-        tg.send("⏰ <b>Cadastro fechando!</b>\n\n" + fmt_event(ev))
-    if len(new) > 15:  # ex.: quando a busca passa a olhar mais longe
-        top = by_score([x for x in new if x["status"] in ev_mod.OPEN_STATUSES])[:10]
-        tg.send(f"🆕 <b>{len(new)} eventos novos</b> (inclusive meses à frente). "
-                f"Os 10 melhores com cadastro ou lista de espera aberta:\n\n" + "\n\n".join(fmt_event(x) for x in top))
-    elif new:
-        tg.send(f"🆕 <b>{len(new)} evento(s) novo(s)</b>\n\n" + "\n\n".join(fmt_event(x) for x in by_score(new)))
-    for ev, old_status in changed:
-        what = "abriu vaga" if ev["status"] == "aberto" else "abriu lista de espera"
-        tg.send(f"🔔 <b>Mudou: {what}</b> (antes: {ev_mod.STATUS_LABEL.get(old_status, old_status)})\n\n" + fmt_event(ev))
-
-    if morning:
-        top = by_score([x for x in relevant if x["status"] in ev_mod.OPEN_STATUSES and x["score"] >= config.GOOD_SCORE])[:8]
-        if top:
-            tg.send("☀️ <b>Bom dia! Melhores eventos abertos pra você:</b>\n\n" + "\n\n".join(fmt_event(x) for x in top))
+    else:
+        announce(tg, new, changed, deadlines)
+        if morning:
+            top = by_score([x for x in relevant if x["status"] in ev_mod.OPEN_STATUSES and x["score"] >= config.GOOD_SCORE])[:8]
+            if top:
+                tg.send("☀️ <b>Bom dia! Melhores eventos abertos pra você:</b>\n\n" + "\n\n".join(fmt_event(x) for x in top))
+    if painel.enabled():
+        pesquisa.update(events, state.setdefault("pesquisa", {}))
+    send_events_to_panel(events, state, full=True)
 
 
 # ============================================================ VENDAS
@@ -570,6 +643,7 @@ HELP = """🤖 <b>Comandos</b>
 /agenda – sua agenda confirmada (com sua classificação em cada evento) + o que está aguardando aprovação
 /eventos – melhores eventos abertos agora, comparados com sua agenda
 /semana – resumo da semana
+/status – o bot está funcionando? última leitura, demora e erros
 /ajuda – esta lista
 
 Também entendo palavras soltas: "relatório", "agenda", "eventos", "vendas"."""
@@ -586,6 +660,28 @@ def job_events_now(client, tg, state):
     top = sorted([x for x in events if x["relevant"] and not x["mine"] and x["status"] in ev_mod.OPEN_STATUSES],
                  key=lambda x: (-x["score"], x.get("date") or ""))[:10]
     tg.send("🔎 <b>Melhores eventos abertos agora</b>\n\n" + ("\n\n".join(fmt_event(x) for x in top) or "Nenhum aberto."))
+
+
+JOB_LABEL = {"vigia": "Vigia de eventos novos", "eventos": "Varredura completa", "vendas": "Vendas", "relatorio": "Relatório diário",
+             "semana": "Resumo semanal", "painel-eventos": "Envio de eventos ao painel", "painel-contas": "Envio de vendas ao painel"}
+
+
+def fmt_status(client, state):
+    s = state.get("saude") or {}
+    lines = ["🩺 <b>Funcionamento do bot</b>"]
+    for job, j in (s.get("jobs") or {}).items():
+        base, _, acc = job.partition(":")
+        name = JOB_LABEL.get(base, base) + (f" ({acc})" if acc else "")
+        mark = "🔴" if j.get("falhas") else "🟢"
+        took = f" · levou {j['ms'] / 1000:.1f}s" if j.get("ms") else ""
+        lines.append(f"{mark} {e(name)}: {when_text(j.get('ok')) or 'ainda não rodou'}{took}")
+        if j.get("falhas"):
+            lines.append(f"      <code>{e(j.get('msg'))}</code> ({j['falhas']}x seguidas)")
+    if client.throttled:
+        lines.append(f"🐢 A Foco pediu para ir mais devagar {client.throttled}x nesta rodada")
+    if state.get("outbox"):
+        lines.append(f"📮 {len(state['outbox'])} aviso(s) na fila de reenvio")
+    return "\n".join(lines)
 
 
 def handle_command(text, client, tg, state):
@@ -615,6 +711,8 @@ def handle_command(text, client, tg, state):
     elif word.startswith("evento"):
         tg.send("🔎 Buscando eventos em SC, PR e RS… leva uns segundos.")
         job_events_now(client, tg, state)
+    elif word.startswith("status"):
+        tg.send(fmt_status(client, state))
     elif word.startswith("semana"):
         job_weekly(client, tg, state, save=False)
     else:
@@ -629,54 +727,121 @@ def process_commands(client, tg, state, timeout=0):
             tg.send(f"⚠️ Deu erro nesse comando: <code>{e(str(ex))[:300]}</code>")
 
 
-def job_listen(client, tg, state, minutes=50, sales_every=180):
-    """Fica escutando o Telegram (resposta na hora) e checando vendas a cada 3 min."""
+def open_accounts(state, main_tg):
+    """Contas extras cujo secret existe: [(conta, client, telegram, memória própria)]."""
+    import os
+    out = []
+    for acc in config.ACCOUNTS[1:]:
+        if not os.environ.get(acc["env"], "").strip():
+            continue
+        sub = state.setdefault("contas", {}).setdefault(acc["id"], {})
+        out.append((acc, FocoClient(env=acc["env"]),
+                    Telegram(sub, acc["chat_env"], prefix=f"👤 <b>{e(acc['label'])}</b>\n", fallback_chat=main_tg.chat_id), sub))
+    return out
+
+
+def job_panel(client, state, extras):
+    """Vendas, pedidos, saldo e agenda de cada conta para o painel. Uma conta com erro não trava a outra."""
+    for acc, cl, sub in [(config.ACCOUNTS[0], client, state)] + [(a, c, s) for a, c, _, s in extras]:
+        if cl.expired:
+            continue
+        try:
+            with saude.timed(state, f"painel-contas:{acc['id']}"):
+                body, commit = painel.collect(cl, acc, sub)
+                painel.push(body)
+                commit()
+        except Exception as ex:
+            print("painel:", acc["id"], type(ex).__name__)
+    try:
+        painel.push({"tipo": "saude", "saude": dict(state.get("saude") or {}, fila=len(state.get("outbox") or []),
+                                                    lento=client.throttled,
+                                                    sessoes={a["id"]: not c.expired for a, c in
+                                                             [(config.ACCOUNTS[0], client)] + [(x[0], x[1]) for x in extras]})})
+    except Exception as ex:
+        print("painel: saúde", type(ex).__name__)
+
+
+def job_extra(acc, client, tg, sub, state):
+    """Conta extra: avisos de venda e mudanças na agenda, com o nome da conta na frente."""
+    tg.flush()
+    try:
+        with saude.timed(state, f"vendas:{acc['id']}"):
+            job_sales(client, tg, sub)
+        hour = now().strftime("%Y-%m-%d-%H")
+        if sub.get("agenda_hour") != hour:
+            check_agenda_changes(ev_mod.fetch_agenda(client), tg, sub)
+            sub["agenda_hour"] = hour
+    except Exception as ex:
+        print("conta extra:", acc["id"], type(ex).__name__)
+    if client.expired and not sub.get("session_alerted"):
+        sub["session_alerted"] = True
+        tg.send(f"🔑 <b>A sessão desta conta venceu.</b> Renove o <code>{acc['env']}</code> (passo a passo no README).")
+    elif client.logged:
+        sub["session_alerted"] = False
+
+
+PANEL_EVERY = 900  # vendas e saldo no painel: a cada 15 min (ou logo depois de uma venda)
+
+
+def job_listen(client, tg, state, minutes=50, sales_every=None):
+    """Fica escutando o Telegram (resposta na hora) e, a cada 3 min, checa vendas e eventos novos."""
     import time
+    every = sales_every or config.WATCH_SECONDS
+    extras = open_accounts(state, tg)
     end = time.time() + minutes * 60
-    last_sales = 0
+    last_check = last_panel = 0
     while time.time() < end:
-        if time.time() - last_sales >= sales_every:
-            job_auto(client, tg, state, commands=False)
-            last_sales = time.time()
+        if time.time() - last_check >= every:
+            last_check = time.time()
+            sold = job_auto(client, tg, state, commands=False)
+            for x in extras:
+                job_extra(*x, state)
+            if painel.enabled() and (sold or time.time() - last_panel >= PANEL_EVERY):
+                last_panel = time.time()
+                job_panel(client, state, extras)
             st.save(state)  # se a rodada for cancelada, o que já foi avisado não se perde
         process_commands(client, tg, state, timeout=25)
 
 
 def job_auto(client, tg, state, commands=True):
+    """Uma rodada. Retorna quantos pedidos novos foram avisados."""
     t = now()
     done = state.setdefault("done", {})
     today = t.date().isoformat()
     errors, error_types = [], []
+    sold = 0
+    tg.flush()
     if commands:
         process_commands(client, tg, state)
 
-    def run(key, fn, *a, **kw):
-        if done.get(key):
-            return
+    def attempt(job, key, fn, *a, **kw):
         try:
-            fn(*a, **kw)
-            done[key] = True
+            with saude.timed(state, job):
+                return fn(*a, **kw), True
         except Exception as ex:  # um job com erro não derruba os outros
             errors.append(f"{key}: {ex}")
-            error_types.append(f"{key.split('-')[0]}: {type(ex).__name__}")
+            error_types.append(f"{job}: {type(ex).__name__}")
+            return None, False
 
-    try:
-        job_sales(client, tg, state)
-    except Exception as ex:
-        errors.append(f"vendas: {ex}")
-        error_types.append(f"vendas: {type(ex).__name__}")
+    def run(job, key, fn, *a, **kw):
+        if not done.get(key) and attempt(job, key, fn, *a, **kw)[1]:
+            done[key] = True
+
+    sold = attempt("vendas", "vendas", job_sales, client, tg, state)[0] or 0
 
     due = [h for h in config.EVENT_CHECK_HOURS if t.hour >= h]
-    if due:  # só a checagem mais recente (se o bot reiniciar às 15h, não roda 7h..15h em sequência)
-        h = due[-1]
+    full_key = f"events-{today}-{due[-1]}" if due else None
+    if full_key and not done.get(full_key):  # só a varredura mais recente (se reiniciar às 15h, não roda 7h..15h)
         morning = not done.get(f"morning-{today}")
-        run(f"events-{today}-{h}", job_events, client, tg, state, morning=morning)
-        if morning and done.get(f"events-{today}-{h}"):
+        run("eventos", full_key, job_events, client, tg, state, morning=morning)
+        if morning and done.get(full_key):
             done[f"morning-{today}"] = True
+    else:
+        attempt("vigia", "vigia", job_watch, client, tg, state)
     if t.hour >= config.REPORT_HOUR:
-        run(f"report-{today}", job_report, client, tg, state)
+        run("relatorio", f"report-{today}", job_report, client, tg, state)
         if t.weekday() == config.WEEKLY_REPORT_WEEKDAY:
-            run(f"weekly-{today}", job_weekly, client, tg, state)
+            run("semana", f"weekly-{today}", job_weekly, client, tg, state)
 
     # esquece marcações com mais de 3 dias
     old = (t.date() - timedelta(days=3)).isoformat()
@@ -699,6 +864,7 @@ def job_auto(client, tg, state, commands=True):
         print("ERROS:", ", ".join(error_types), "(detalhes vão pro Telegram)")
     if client.logged:
         state["session_alerted"] = False
+    return sold
 
 
 def main():
@@ -722,6 +888,11 @@ def main():
             evs = ev_mod.fetch_all(client, days_ahead=30)
             print(f"✅ Eventos OK: {len(evs)} em SC/PR/RS nos próximos 30 dias, "
                   f"{sum(1 for x in evs if x.get('photographers') or x.get('waitlist'))} com nº de fotógrafos")
+            near = ev_mod.fetch_near(client)
+            print(f"✅ Vigia rápido OK: {len(near)} eventos em {config.WATCH_RADIUS_KM} km")
+            for acc, cl, _, _ in open_accounts(state, tg):
+                cl.login()
+                print(f"✅ {acc['id']}: sessão OK, {len(sales_mod.fetch_sales(cl))} eventos com venda")
             ag = ev_mod.fetch_agenda(client)
             print(f"✅ Agenda OK: {sum(1 for a in ag.values() if a['mine'] == 'inscrito')} confirmados, "
                   f"{sum(1 for a in ag.values() if a['mine'] == 'espera')} na lista de espera")

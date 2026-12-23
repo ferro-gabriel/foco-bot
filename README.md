@@ -5,13 +5,16 @@ Roda sozinho no GitHub (grátis, na nuvem), 24h por dia, e te manda no Telegram:
 | Quando | O quê |
 |---|---|
 | A cada 3 min | 💰 **Venda nova**, um aviso por pedido: fotos vendidas **sem marca d'água**, evento, Premium/Alta/vídeo, hora do pagamento, Pix/cartão, sua parte, quanto o cliente pagou, horário em que as fotos foram tiradas, total do evento × média dos fotógrafos e quanto você já vendeu hoje |
-| 7h | ☀️ Melhores eventos abertos + 🆕 eventos novos + ⏰ cadastros fechando |
-| 18h | 🆕 eventos novos, vagas que abriram, listas de espera que abriram |
+| A cada 3 min | 🆕 **Evento novo**, 🔔 vaga ou lista de espera que abriu (até 300 km de Blumenau). Cada aviso traz o botão que abre a página do evento na Foco, onde você confirma a inscrição. Das 22h às 7h chega sem som |
+| De hora em hora | Varredura completa de SC, PR e RS + ⏰ cadastros fechando |
+| 7h | ☀️ Melhores eventos abertos |
 | 9h | 📊 Relatório diário + relatório detalhado do **evento em foco**, se houver (horários que mais vendem, Premium x Alta, você x média dos fotógrafos, fotos vendidas) |
 | Segunda 9h | 🗓 Resumo da semana + você × média dos fotógrafos em cada evento |
 
 ## Comandos no Telegram (resposta na hora)
-`/relatorio` · `/vendas` · `/agenda` · `/eventos` · `/semana` · `/ajuda`
+`/relatorio` · `/vendas` · `/agenda` · `/eventos` · `/semana` · `/status` · `/ajuda`
+
+`/status` mostra se cada tarefa está funcionando, quando rodou por último e o último erro.
 
 Os eventos recomendados já vêm comparados com a sua agenda: o que você já está inscrito ou na lista de espera não aparece de novo, e eventos no mesmo dia de um compromisso seu vêm com ⚠️. Quando você é aprovado numa lista de espera, chega 🎉. No `/agenda`, cada evento confirmado vem com a sua classificação nele (🏆 27º de 63 fotógrafos), a mesma do Painel do Evento.
 
@@ -38,9 +41,21 @@ Em **Settings → Secrets and variables → Actions → New repository secret** 
 | `FOCO_COOKIE` | sua sessão do FocoMarket (veja "Renovar a sessão") |
 | `TELEGRAM_TOKEN` | token que o @BotFather te deu |
 | `STATE_KEY` | chave da memória criptografada (já criada; cópia local em `.env`) |
+| `PAINEL_KEY` | opcional: chave criada em Ajustes no painel (goaspekto.com.br/focoradical) |
+| `FOCO_COOKIE_2` | opcional: sessão da segunda conta, cadastrada pela própria dona |
+| `TELEGRAM_CHAT_ID_2` | opcional: conversa que recebe os avisos da segunda conta |
 
 Depois mande um "oi" para o seu bot no Telegram e rode **Actions → foco-bot → Run workflow → test**.
 O chat é descoberto sozinho.
+
+## Arquitetura
+- `foco/client.py`: acesso à Foco, com intervalo de 1,1 s entre pedidos e espera quando o site responde 429.
+- `foco/events.py` (eventos), `foco/sales.py` (vendas), `foco/telegram.py` (envio com fila: aviso que falha é reenviado).
+- `foco/saude.py`: situação das tarefas e registro de erros. `foco/pesquisa.py`: redes, percurso e distâncias lidos no site oficial da prova.
+- `foco/painel.py`: envia eventos, vendas e saúde ao painel. Não envia dados de compradores nem bancários.
+- `main.py`: vigia (3 min), vendas (3 min), varredura (1 h), painel (15 min). Se o painel cair, o bot segue normal.
+- O bot nunca se inscreve sozinho: há termos a aceitar e pontos a perder em caso de desistência.
+- `tools/importar_conta_anterior.py`: leva os resultados da conta antiga ao painel (uma vez).
 
 ## Rodar no Mac (opcional)
 ```bash
