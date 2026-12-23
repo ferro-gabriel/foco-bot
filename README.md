@@ -55,7 +55,7 @@ O chat é descoberto sozinho.
 - `foco/painel.py`: envia eventos, vendas e saúde ao painel. Não envia dados de compradores nem bancários.
 - `main.py`: vigia (3 min), vendas (3 min), varredura (1 h), painel (15 min). Se o painel cair, o bot segue normal.
 - O bot nunca se inscreve sozinho: há termos a aceitar e pontos a perder em caso de desistência.
-- `tools/importar_conta_anterior.py`: leva os resultados da conta antiga ao painel (uma vez).
+- `tools/ligar-painel.sh`: guarda a chave do painel no GitHub e leva a conta antiga (pessoal, até 19/11/2026) ao painel.
 
 ## Rodar no Mac (opcional)
 ```bash
