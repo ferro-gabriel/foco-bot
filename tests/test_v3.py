@@ -187,5 +187,16 @@ class PanelTests(unittest.TestCase):
         self.assertIn("🟢 Vigia", main.fmt_status(mock.Mock(throttled=0), st))
 
 
+class MesesTest(unittest.TestCase):
+    def test_monthly_matches_foco_box(self):
+        ov = {"monthMetrics": {"month": "2027-01"}, "monthly": [{"month": "2026-11", "commission": 100.5}],
+              "level": {"months": [{"label": "Set", "sales": 1.0}, {"label": "Out", "sales": 2.0},
+                                   {"label": "Nov", "sales": 300.5}, {"label": "Dez", "sales": 4.0}], "currentMonthCommission": 5.0}}
+        m = painel.monthly(ov)
+        self.assertEqual(m["2026-11"], {"propria": 100.5, "foco": 300.5})
+        self.assertEqual([m[k]["foco"] for k in ("2026-09", "2026-10", "2026-12", "2027-01")], [1.0, 2.0, 4.0, 5.0])
+        self.assertEqual(painel.monthly({}), {})
+
+
 if __name__ == "__main__":
     unittest.main()

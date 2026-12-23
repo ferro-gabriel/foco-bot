@@ -78,6 +78,25 @@ def analyse(client, cid):
     }
 
 
+def monthly(ov):
+    """Faturamento por mês do PAGAMENTO, como a Foco mostra. `propria` = só esta conta; `foco` = o quadro
+    "Meu faturamento", que soma também a conta antiga da mesma pessoa (4 meses fechados + o atual)."""
+    level, cur = ov.get("level") or {}, str((ov.get("monthMetrics") or {}).get("month") or "")
+    out = {}
+    for m in ov.get("monthly") or []:
+        if m.get("month") and m.get("commission") is not None:
+            out.setdefault(m["month"], {})["propria"] = m["commission"]
+    if len(cur) == 7 and cur[4] == "-":
+        n = int(cur[:4]) * 12 + int(cur[5:]) - 1
+        vals = [m.get("sales") for m in level.get("months") or []]
+        for back, v in enumerate(reversed(vals), 1):
+            if v is not None:
+                out.setdefault(f"{(n - back) // 12}-{(n - back) % 12 + 1:02d}", {})["foco"] = v
+        if level.get("currentMonthCommission") is not None:
+            out.setdefault(cur, {})["foco"] = level["currentMonthCommission"]
+    return out
+
+
 def collect(client, acc, sub):
     """Tudo o que o painel mostra de uma conta. `sub` é a memória dessa conta; as marcas só avançam
     depois que o painel confirma (commit), então uma falha de rede é reenviada na próxima."""
@@ -109,6 +128,7 @@ def collect(client, acc, sub):
         },
         "vendas": [dict(s, analise=analyses.get(cid)) for cid, s in sales.items()],
         "pedidos": orders,
+        "meses": monthly(ov),
         "agenda": [{"id": k, "situacao": v["mine"], "nome": v["title"], "data": v["date"], "cidade": v["city"], "uf": v["uf"],
                     "panel": v["panel"]} for k, v in agenda.items()],
     }
