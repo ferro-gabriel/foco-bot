@@ -47,21 +47,25 @@ def _past(ts):
 
 def status_of(it):
     """A mesma regra do botão do card no site."""
-    if it.get("userSignedToCompetition"):
-        return "inscrito"
+    return "inscrito" if it.get("userSignedToCompetition") else public_status(it)
+
+
+def public_status(it):
+    """Situação do evento para quem ainda não entrou: serve para avisar colegas quando abre vaga onde você já está."""
+    signed = it.get("userSignedToCompetition")  # já entrou: a trava de nível é sua, não do evento
     if it.get("status") == PENDING_ORGANIZER:
         return "aprovacao"
     slots = it.get("eventSlotsAvailability") or {}
     if it.get("waitingListEnabled"):
         if it.get("waitingListStatus") == "rejected" or _past(it.get("waitingListDeadline")):
             return "espera_encerrada"
-        if slots and not slots.get("isEligible", True):
+        if slots and not slots.get("isEligible", True) and not signed:
             return "nivel"
         return "espera"
     if it.get("registerDate") and _past(it["registerDate"]):
         return "encerrado"
     if it.get("isPool") and slots:
-        if not slots.get("isEligible", True):
+        if not slots.get("isEligible", True) and not signed:
             return "nivel"
         if slots.get("availableSlots") == 0:
             return "esgotado"
@@ -131,6 +135,7 @@ def parse_item(it, detail=None):
         "uf": (it.get("state") or {}).get("abbreviation") or "",
         "date": (it.get("date") or "")[:10] or None,
         "status": status_of(it),
+        "public_status": public_status(it),
         "deadline": str(deadline)[:19] if deadline else None,
         "deadline_label": ("Lista de espera encerra em" if wl_open else "Limite de cadastro") if deadline else None,
         "vagas": slots.get("availableSlots"),

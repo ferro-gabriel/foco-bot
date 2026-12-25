@@ -42,6 +42,11 @@ def e(s):
 
 # ============================================================ EVENTOS
 
+def open_status(ev):
+    """Situação das vagas, mesmo quando você já está inscrito (aí o status normal só diz "inscrito")."""
+    return ev.get("public_status") or ev["status"] if ev["status"] == "inscrito" else ev["status"]
+
+
 def fmt_event(ev):
     d = datetime.fromisoformat(ev["date"]) if ev.get("date") else None
     dist = ""
@@ -88,7 +93,7 @@ def fmt_event(ev):
         f"<b>{e(ev['title'])}</b>",
         f"📍 {e(ev['city'])}/{e(ev['uf'])}{dist} · 📅 {WEEKDAYS[d.weekday()] + ' ' + d.strftime('%d/%m') if d else '?'}",
         f"🏷 {e(ev['sport'])}" + (" · " + " · ".join(extra) if extra else ""),
-        f"⭐ <b>{ev['score']}</b>/10 · {ev_mod.STATUS_LABEL.get(ev['status'], ev['status'])}{deadline}",
+        f"⭐ <b>{ev['score']}</b>/10 · {ev_mod.STATUS_LABEL.get(open_status(ev), open_status(ev))}{deadline}",
         *(["💲 " + " · ".join(prices)] if prices else []),
         *([" · ".join(info)] if info else []),
         " · ".join(links),
@@ -123,7 +128,7 @@ def mark_agenda(events, agenda):
             by_date.setdefault(a["date"], []).append(a)
     for ev in events:
         mine = agenda.get(ev["id"])
-        ev["mine"] = mine["mine"] if mine else None
+        ev["mine"] = mine["mine"] if mine else "inscrito" if ev.get("status") == "inscrito" else None
         same_day = [a for a in by_date.get(ev.get("date"), []) if a["id"] != ev["id"]]
         ev["conflicts"] = [a["title"].title()[:45] for a in same_day]
     return events
@@ -239,19 +244,24 @@ def triage(events, state, first_run=False):
     for ev in events:
         old = seen.get(ev["id"])
         want = ev["relevant"] and not ev["mine"]
+        status = open_status(ev)
         told = True if old and "told" not in old else bool(old and old["told"])  # memória antiga: já avisado
         alerts = dict((old or {}).get("alerts") or {})
-        entry = {"title": ev["title"], "date": ev["date"], "status": ev["status"], "score": ev["score"],
+        entry = {"title": ev["title"], "date": ev["date"], "status": status, "score": ev["score"],
                  "deadline_alerted": (old or {}).get("deadline_alerted"), "told": told or bool(want or ev["mine"])}
+        # vaga que reabre avisa também onde você já está inscrito ou na espera: serve para chamar colegas.
+        # "inscrito" na memória antiga não diz como estavam as vagas: a primeira leitura só anota.
+        reopened = (old and (ev["relevant"] or ev["mine"]) and old["status"] not in (status, "inscrito")
+                    and status in ev_mod.OPEN_STATUSES)
+        if not first_run and not (want and not told) and reopened:
+            last = alerts.get(status)  # vaga que abre e fecha várias vezes: no máximo 1 aviso por dia
+            if not last or (now() - datetime.fromisoformat(last)).total_seconds() > 86400:
+                changed.append((ev, old["status"]))
+                alerts[status] = stamp
         if want and not first_run:
             if not told:  # evento novo, ou que só agora ficou grande o bastante para interessar
                 new.append(ev)
                 alerts[ev["status"]] = stamp
-            elif old and ev["status"] != old["status"] and ev["status"] in ev_mod.OPEN_STATUSES:
-                last = alerts.get(ev["status"])  # vaga que abre e fecha várias vezes: no máximo 1 aviso por dia
-                if not last or (now() - datetime.fromisoformat(last)).total_seconds() > 86400:
-                    changed.append((ev, old["status"]))
-                    alerts[ev["status"]] = stamp
             if (ev["score"] >= config.GOOD_SCORE or ev["watch"]) and ev["status"] in ev_mod.OPEN_STATUSES and ev.get("deadline"):
                 try:
                     dl = datetime.strptime(ev["deadline"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ)
@@ -284,7 +294,9 @@ def announce(tg, new, changed, deadlines):
         for ev in by_score(new):  # um aviso por evento, cada um com o próprio botão
             tg.send("🆕 <b>Evento novo</b>\n\n" + fmt_event(ev), event_buttons(ev), silent)
     for ev, old_status in changed:
-        what = "abriu vaga" if ev["status"] == "aberto" else "abriu lista de espera"
+        what = "abriu vaga" if open_status(ev) == "aberto" else "abriu lista de espera"
+        if ev.get("mine"):
+            what += ", dá para avisar os colegas"
         tg.send(f"🔔 <b>Mudou: {what}</b> (antes: {ev_mod.STATUS_LABEL.get(old_status, old_status)})\n\n" + fmt_event(ev),
                 event_buttons(ev), silent)
 
@@ -312,7 +324,7 @@ def job_watch(client, tg, state):
     if not seen:
         return 0  # a primeira varredura completa monta a base
     raw = ev_mod.fetch_near(client)
-    ids = [i for i, it in raw.items() if i not in seen or ev_mod.status_of(it) != seen[i]["status"]]
+    ids = [i for i, it in raw.items() if i not in seen or ev_mod.public_status(it) != seen[i]["status"]]
     ids = sorted(ids, key=int, reverse=True)[:MAX_WATCH_DETAILS]  # número maior = cadastrado há menos tempo
     agenda = {k: dict(v, id=k) for k, v in (state.get("agenda") or {}).items()}
     cache = state.setdefault("ev_details", {})

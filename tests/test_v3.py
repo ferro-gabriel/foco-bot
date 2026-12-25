@@ -83,6 +83,47 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(n, 1)
 
 
+class ReopenedWhileSignedTests(unittest.TestCase):
+    """Vaga que reabre avisa mesmo com você inscrito, para chamar colegas."""
+    def raw(self, slots, **kw):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "future.json")) as f:
+            it = next(x for x in json.load(f)["items"] if x["id"] == 300001)
+        return dict(it, **{"userSignedToCompetition": True, "eventSlotsAvailability": {"isEligible": False, "availableSlots": slots}, **kw})
+
+    def watch(self, st, it):
+        tg = Recorder(st)
+        with mock.patch.object(events, "fetch_near", lambda c: {"300001": it}):
+            main.job_watch(tb.FakeClient(), tg, st)
+        return tg.sent
+
+    def test_alerts_when_slot_reopens(self):
+        st = base_state()
+        st["agenda"] = {"300001": {"mine": "inscrito", "title": "X", "date": "2030-10-17"}}
+        self.assertEqual(self.watch(st, self.raw(0)), [])      # esgotou: silêncio
+        sent = self.watch(st, self.raw(2))
+        self.assertEqual(len(sent), 1)
+        self.assertIn("abriu vaga, dá para avisar os colegas", sent[0][0])
+        self.assertIn("Você já está inscrito", sent[0][0])
+        self.assertIn("Cadastro aberto", sent[0][0])
+        self.assertEqual(sent[0][1][0][0], "Abrir na Foco")
+        self.assertEqual(self.watch(st, self.raw(0)) + self.watch(st, self.raw(1)), [])  # 1 por dia
+
+    def test_old_memory_and_signup_are_silent(self):
+        st = base_state()
+        st["events"]["300001"]["status"] = "inscrito"  # memória de antes desta versão
+        self.assertEqual(self.watch(st, self.raw(3)), [])
+        st = base_state()                              # acabou de se inscrever num evento aberto
+        self.assertEqual(self.watch(st, self.raw(3)), [])
+
+    def test_waitlist_reopens_while_pending(self):
+        st = base_state()
+        st["agenda"] = {"300001": {"mine": "espera", "title": "X", "date": "2030-10-17"}}
+        st["events"]["300001"]["status"] = "espera_encerrada"
+        sent = self.watch(st, self.raw(None, userSignedToCompetition=False, waitingListEnabled=True,
+                                       waitingListDeadline="2099-01-01 10:00:00", eventSlotsAvailability=None))
+        self.assertIn("abriu lista de espera, dá para avisar", sent[0][0])
+
+
 class TelegramTests(unittest.TestCase):
     def tg(self, st):
         with mock.patch.dict(os.environ, {"TELEGRAM_TOKEN": "x", "DRY_RUN": "", "TELEGRAM_CHAT_ID": "1"}):
